@@ -1,0 +1,4 @@
+interface:
+  display_name: "Conventional Commits"
+  short_description: "Prepare commits e títulos de PR para o kc-lab"
+  default_prompt: "Use $conventional-commits para sugerir uma mensagem para o diff atual."

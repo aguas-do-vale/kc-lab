@@ -1,0 +1,77 @@
+{
+  "skills": {
+    "domain-modeling": {
+      "commit": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+      "computedHash": "0309daaa3e5520b6a1d9c8496bb20284c478748148910730294311ee5690e364",
+      "installMode": "copy",
+      "ref": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+      "skillPath": "skills/engineering/domain-modeling/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "grill-me": {
+      "commit": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+      "computedHash": "ab1acb9fbd9eaee03da254abb8a8de228d1e7a07475fe959da4a5eefa34ea4b9",
+      "installMode": "copy",
+      "ref": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+      "skillPath": "skills/productivity/grill-me/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "grill-with-docs": {
+      "commit": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+      "computedHash": "02e258f41d210f9b2e7cce9faf62b3c59e8fcebe5d2736369c3cd07d471324f8",
+      "installMode": "copy",
+      "ref": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+      "skillPath": "skills/engineering/grill-with-docs/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "grilling": {
+      "commit": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+      "computedHash": "d5a97de4772ce8bd340be2870235fe94a0c97ec19cfb33f1d9459d59a9dbbd40",
+      "installMode": "copy",
+      "ref": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+      "skillPath": "skills/productivity/grilling/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "principle-fix-root-causes": {
+      "commit": "21fd23b108e61ccfbc99f48a07a3168dbec8e052",
+      "computedHash": "caa4470c10bb7e5c58fac5da77154c5536a89e4549e292f8ecff8ac61b2b4546",
+      "installMode": "copy",
+      "ref": "21fd23b108e61ccfbc99f48a07a3168dbec8e052",
+      "skillPath": "pstack/skills/principle-fix-root-causes/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    },
+    "principle-make-operations-idempotent": {
+      "commit": "21fd23b108e61ccfbc99f48a07a3168dbec8e052",
+      "computedHash": "bd489510037de30e8b5924bc3eb60fd93f65621992295698ac9e7bea3f4e68b9",
+      "installMode": "copy",
+      "ref": "21fd23b108e61ccfbc99f48a07a3168dbec8e052",
+      "skillPath": "pstack/skills/principle-make-operations-idempotent/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    },
+    "principle-prove-it-works": {
+      "commit": "21fd23b108e61ccfbc99f48a07a3168dbec8e052",
+      "computedHash": "e1903c637f60b63a8ded3ca9ec60d132190f0473085581be7fcf1fb8cb18bb49",
+      "installMode": "copy",
+      "ref": "21fd23b108e61ccfbc99f48a07a3168dbec8e052",
+      "skillPath": "pstack/skills/principle-prove-it-works/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    },
+    "principle-subtract-before-you-add": {
+      "commit": "21fd23b108e61ccfbc99f48a07a3168dbec8e052",
+      "computedHash": "97e61b7e5e8fa4aa1673b1d1d3a5508f5f36cc2f888866caf68992469569171e",
+      "installMode": "copy",
+      "ref": "21fd23b108e61ccfbc99f48a07a3168dbec8e052",
+      "skillPath": "pstack/skills/principle-subtract-before-you-add/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

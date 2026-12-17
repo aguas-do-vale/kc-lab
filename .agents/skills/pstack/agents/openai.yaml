@@ -1,0 +1,4 @@
+interface:
+  display_name: "pstack"
+  short_description: "Aplique os princípios do pstack no kc-lab"
+  default_prompt: "Use $pstack para investigar a falha de inicialização do Keycloak e validar a correção."
