@@ -1,0 +1,62 @@
+name-template: 'kc-lab: v$RESOLVED_VERSION'
+tag-template: 'v$RESOLVED_VERSION'
+change-template: '- $CHANGE_TITLE @$CHANGE_AUTHOR ($CHANGE_REFERENCE)'
+change-title-escapes: '\<*_&'
+template: |
+  ## Changes on $REPOSITORY
+
+  $CHANGES
+
+# Match titles too, so unlabelled PRs from forks are included.
+categories:
+  - type: version-resolver
+    semver-increment: major
+    when:
+      - label: breaking-change
+      - conventional:
+          breaking: true
+  - title: '✨ Features'
+    semver-increment: minor
+    exclusive: true
+    when:
+      - labels: [feat, breaking-change]
+      - conventional:
+          type: feat
+      - conventional:
+          breaking: true
+  - title: '🐞 Bug Fixes'
+    exclusive: true
+    when:
+      - label: fix
+      - conventional:
+          type: fix
+  - title: '🔧 Maintenance'
+    semver-increment: patch
+
+sync-labels: true
+autolabeler:
+  - labels: [breaking-change]
+    title: ['/^\w+(\([^)]+\))?!: /i', '/^breaking[ -]change:/i']
+    body: ['/^breaking[ -]change:/im']
+  - labels: [feat]
+    title: ['/^feat(\([^)]+\))?!?: /i']
+  - labels: [fix]
+    title: ['/^fix(\([^)]+\))?!?: /i']
+  - labels: [chore]
+    title: ['/^chore(\([^)]+\))?!?: /i']
+  - labels: [refactor]
+    title: ['/^refactor(\([^)]+\))?!?: /i']
+  - labels: [build]
+    title: ['/^build(\([^)]+\))?!?: /i']
+  - labels: [ci]
+    title: ['/^ci(\([^)]+\))?!?: /i']
+  - labels: [docs]
+    title: ['/^docs(\([^)]+\))?!?: /i']
+  - labels: [style]
+    title: ['/^style(\([^)]+\))?!?: /i']
+  - labels: [revert]
+    title: ['/^revert(\([^)]+\))?!?: /i']
+  - labels: [test]
+    title: ['/^test(\([^)]+\))?!?: /i']
+  - labels: [perf]
+    title: ['/^perf(\([^)]+\))?!?: /i']

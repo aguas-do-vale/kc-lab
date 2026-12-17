@@ -1,0 +1,52 @@
+name: Generate new release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  autolabel:
+    name: Label pull request
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency: release-drafter-pr-${{ github.event.number }}
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write # Create missing labels.
+    steps:
+      - uses: release-drafter/release-drafter/autolabeler@219950ee989b0cc9e6515de35a006bb6686309b7 # v8.0.0
+        with:
+          config-name: release-drafter.conf.yaml
+          # Fork and Dependabot PRs receive a read-only token.
+          dry-run: ${{ github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' }}
+
+  update_release_draft:
+    name: Update release draft
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    concurrency: release-drafter-main
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Use the initial commit until the first stable release
+        id: baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          count=$(gh release list --repo "$GITHUB_REPOSITORY" \
+            --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq 'length')
+          if [[ "$count" == 0 ]]; then
+            echo "from=5e9c0018bb58f0b7b126f27d58220c7d443f6448423124d88969f95d102276c2" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: release-drafter/release-drafter@219950ee989b0cc9e6515de35a006bb6686309b7 # v8.0.0
+        with:
+          config-name: release-drafter.conf.yaml
+          from: ${{ steps.baseline.outputs.from }}
