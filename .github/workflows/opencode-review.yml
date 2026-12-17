@@ -1,0 +1,604 @@
+# Automatic pull request review with OpenCode v2.
+#
+# Two jobs, split by privilege:
+#
+#   review  runs the model. It holds the OpenCode credential and the checked-out
+#           PR code, but has no write permission and no GITHUB_TOKEN in the
+#           model's environment. It publishes its report only as an artifact.
+#   post    runs no model and checks out nothing. It reads the artifact and
+#           comments with pull-requests: write.
+#
+# The split means a prompt injection in the PR cannot post, edit, or exfiltrate
+# through the GitHub API: the job that holds the credential cannot write.
+#
+# Setup and the list of variables: docs/opencode-review.md
+
+name: OpenCode review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to review
+        required: true
+        type: string
+      prompt:
+        description: Optional prompt override
+        required: false
+        type: string
+
+# One review per pull request; a new push supersedes a running one.
+# github.event.inputs is used rather than the `inputs` context because `inputs`
+# is only defined for workflow_dispatch and workflow_call events.
+concurrency:
+  group: opencode-review-${{ github.event.pull_request.number || github.event.inputs.pr || github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  # Pinned OpenCode v2 release. The installer takes --version, so the binary is
+  # reproducible; bump deliberately rather than tracking latest.
+  OPENCODE_VERSION: ${{ vars.OPENCODE_VERSION || '2.2.3' }}
+  # Model selection. Both accept any provider/model reference; the free
+  # opencode/* models need no credits. See docs/opencode-review.md.
+  OPENCODE_MODEL: ${{ vars.OPENCODE_MODEL || 'opencode/deepseek-v4.1-flash-free' }}
+  OPENCODE_FALLBACK_MODEL: ${{ vars.OPENCODE_FALLBACK_MODEL || 'opencode/big-pickle' }}
+  OPENCODE_MAX_MINUTES: ${{ vars.OPENCODE_MAX_MINUTES || '15' }}
+  # Service account whose client_id the OIDC token exchange names. This is an
+  # identifier, not a credential: the workflow's OIDC subject token is what
+  # authenticates, so it is safe to keep in the file and override per repo.
+  OPENCODE_SERVICE_ACCOUNT_ID: ${{ vars.OPENCODE_SERVICE_ACCOUNT_ID || 'sk_1646f51f-fd08-4583-ace0-127748b00770' }}
+  OPENCODE_CONSOLE_AUDIENCE: https://opencode.ai/console
+  OPENCODE_CONSOLE_TOKEN_URL: https://opencode.ai/console/auth/oauth/token
+
+jobs:
+  review:
+    name: Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: opencode-review
+
+    # Forks get no secrets and a read-only token, so the run could not post
+    # anyway. Skipping them also keeps untrusted PR code away from the
+    # credential. Drafts are skipped until they are marked ready.
+    if: >-
+      (
+        github.event_name == 'pull_request'
+        && github.event.pull_request.draft == false
+        && github.event.pull_request.head.repo.full_name == github.repository
+      )
+      || github.event_name == 'workflow_dispatch'
+
+    permissions:
+      id-token: write # OIDC exchange for the OpenCode service account
+      contents: read # checkout
+      pull-requests: read # read the PR, its diff and its commits
+
+    outputs:
+      pr-number: ${{ steps.pr-context.outputs.pr_number }}
+      head-sha: ${{ steps.pr-context.outputs.head_sha }}
+
+    steps:
+      - name: Resolve pull request context
+        id: pr-context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          INPUT_PR: ${{ github.event.inputs.pr }}
+        run: |
+          set -euo pipefail
+
+          case "$EVENT_NAME" in
+            pull_request) pr_number="$EVENT_PR_NUMBER" ;;
+            workflow_dispatch) pr_number="$INPUT_PR" ;;
+            *) echo "::error::Unsupported event: $EVENT_NAME" >&2; exit 1 ;;
+          esac
+
+          if ! [[ "$pr_number" =~ ^[0-9]+$ ]]; then
+            echo "::error::Pull request number is not a positive integer: '$pr_number'" >&2
+            exit 1
+          fi
+
+          pr_json="$(gh api "repos/$REPO/pulls/$pr_number")"
+
+          state="$(jq -r '.state' <<<"$pr_json")"
+          if [ "$state" != "open" ]; then
+            echo "::error::Pull request $pr_number is $state, not open." >&2
+            exit 1
+          fi
+
+          # Read the base and head once. Every later step uses these values, so
+          # a push between the checkout and the diff cannot pair one tree with
+          # another's diff.
+          head_sha="$(jq -r '.head.sha' <<<"$pr_json")"
+          base_sha="$(jq -r '.base.sha' <<<"$pr_json")"
+          head_repo="$(jq -r '.head.repo.full_name // empty' <<<"$pr_json")"
+
+          if ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || ! [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not read base and head SHAs for pull request $pr_number." >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$head_repo" != "$REPO" ]; then
+            echo "::error::Pull request $pr_number comes from fork '$head_repo'; refusing." >&2
+            exit 1
+          fi
+
+          {
+            echo "pr_number=$pr_number"
+            echo "head_sha=$head_sha"
+            echo "base_sha=$base_sha"
+          } >>"$GITHUB_OUTPUT"
+
+          echo "Reviewing PR #$pr_number"
+          echo "  base: $base_sha"
+          echo "  head: $head_sha"
+
+      - name: Checkout pull request head
+        uses: actions/checkout@v4 # v4.2.2
+        with:
+          ref: ${{ steps.pr-context.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Remove symlinks from the checkout
+        # OpenCode v2's read and grep tools follow a symlink to any path, and
+        # the external_directory rules only see the path inside the checkout.
+        # This repository tracks no symlinks, so any symlink here is untrusted
+        # PR content.
+        run: |
+          set -euo pipefail
+          found="$(find . -path ./.git -prune -o -type l -print)"
+          if [ -n "$found" ]; then
+            echo "::warning::Removing symlinks from the checkout:"
+            printf '%s\n' "$found"
+            printf '%s\n' "$found" | xargs -r rm -f --
+          else
+            echo "No symlinks in the checkout."
+          fi
+
+      - name: Sign in to OpenCode
+        env:
+          AUDIENCE: ${{ env.OPENCODE_CONSOLE_AUDIENCE }}
+          TOKEN_URL: ${{ env.OPENCODE_CONSOLE_TOKEN_URL }}
+          CLIENT_ID: ${{ env.OPENCODE_SERVICE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::error::No OIDC token available. The job needs 'id-token: write'." >&2
+            exit 1
+          fi
+          if [ -z "$CLIENT_ID" ]; then
+            echo "::error::OPENCODE_SERVICE_ACCOUNT_ID is not set." >&2
+            exit 1
+          fi
+
+          # Exchange the workflow's OIDC token for a short-lived Console token.
+          oidc_response="$(curl -sSf --oauth2-bearer "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE")" || {
+            echo "::error::Could not request the GitHub Actions OIDC token." >&2
+            exit 1
+          }
+          oidc="$(jq -r '.value // empty' <<<"$oidc_response")"
+          if [ -z "$oidc" ]; then
+            echo "::error::The OIDC response carried no token value." >&2
+            exit 1
+          fi
+
+          token_response="$(curl -sSf "$TOKEN_URL" \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+            --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:jwt' \
+            --data-urlencode "client_id=$CLIENT_ID" \
+            --data-urlencode "subject_token=$oidc")" || {
+            echo "::error::The OpenCode Console token exchange failed." >&2
+            echo "::notice::Check that service account '$CLIENT_ID' exists and trusts this repository." >&2
+            exit 1
+          }
+          token="$(jq -r '.access_token // empty' <<<"$token_response")"
+          if [ -z "$token" ]; then
+            echo "::error::The token exchange returned no access_token." >&2
+            exit 1
+          fi
+
+          # Mask before the value can reach any log, then export for later steps.
+          echo "::add-mask::$token"
+          printf 'OPENCODE_API_KEY=%s\n' "$token" >>"$GITHUB_ENV"
+          echo "Signed in to the OpenCode Console as service account $CLIENT_ID."
+
+      - name: Install OpenCode v2
+        run: |
+          set -euo pipefail
+          echo "Installing OpenCode $OPENCODE_VERSION"
+          curl -fsSL https://opencode.ai/v2/install |
+            bash -s -- --version "$OPENCODE_VERSION" --no-modify-path
+          opencode --version
+
+      - name: Collect pull request evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr-context.outputs.pr_number }}
+          BASE_SHA: ${{ steps.pr-context.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.pr-context.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p pr-context
+
+          # Keep only the fields a review uses, so the model can read the whole
+          # record instead of a page of API noise.
+          gh api "repos/$REPO/pulls/$PR_NUMBER" |
+            jq '{
+              number, title, body, state, draft,
+              base: .base.ref, head: .head.ref,
+              base_sha: .base.sha, head_sha: .head.sha,
+              author: .user.login,
+              additions, deletions, changed_files, commits
+            }' >pr-context/pr.json
+
+          gh api "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" |
+            jq '[.[] | {filename, status, additions, deletions, changes}]' \
+              >pr-context/changed-files.json
+
+          gh api "repos/$REPO/pulls/$PR_NUMBER/commits?per_page=250" |
+            jq '[.[] | {sha, message: .commit.message, author: .commit.author.name,
+                        verified: .commit.verification.verified}]' \
+              >pr-context/commits.json
+
+          # Three-dot diff from the merge base, byte for byte what GitHub shows.
+          git diff "$BASE_SHA...$HEAD_SHA" >pr-context/diff.patch
+
+          echo "Evidence collected:"
+          wc -c pr-context/*
+          echo "  changed files: $(jq 'length' pr-context/changed-files.json)"
+          echo "  commits:       $(jq 'length' pr-context/commits.json)"
+
+      - name: Build the review prompt
+        env:
+          PROMPT_OVERRIDE: ${{ github.event.inputs.prompt }}
+          PR_NUMBER: ${{ steps.pr-context.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.pr-context.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$PROMPT_OVERRIDE" ]; then
+            printf '%s\n' "$PROMPT_OVERRIDE" >pr-context/prompt.md
+            echo "Using the prompt from the workflow input."
+            exit 0
+          fi
+
+          if [ ! -f .github/prompts/opencode-review.md ]; then
+            echo "::error::.github/prompts/opencode-review.md is missing from the PR head." >&2
+            exit 1
+          fi
+
+          {
+            cat .github/prompts/opencode-review.md
+            printf '\n---\n\n'
+            printf 'Pull request: #%s\n' "$PR_NUMBER"
+            printf 'Head commit: %s\n' "$HEAD_SHA"
+            printf 'Diff: pr-context/diff.patch (%s bytes)\n' "$(wc -c <pr-context/diff.patch)"
+          } >pr-context/prompt.md
+
+          echo "Prompt built ($(wc -c <pr-context/prompt.md) bytes)."
+
+      - name: Run the review with model fallback
+        id: run-review
+        env:
+          # OPENCODE_API_KEY arrives from $GITHUB_ENV, set by the sign-in step.
+          # It is deliberately not listed here, and GITHUB_TOKEN is not passed
+          # to this step at all: the model must hold no GitHub credential.
+          PR_NUMBER: ${{ steps.pr-context.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.pr-context.outputs.head_sha }}
+          # Inline configuration only: a PR's own opencode.json or .opencode/
+          # must not be able to grant the agent a shell or an MCP server.
+          OPENCODE_DISABLE_PROJECT_CONFIG: "1"
+          OPENCODE_PURE: "1"
+          OPENCODE_DISABLE_EXTERNAL_SKILLS: "1"
+          OPENCODE_CONFIG_CONTENT: |
+            {
+              "$schema": "https://opencode.ai/config.json",
+              "permissions": [
+                { "action": "read",               "resource": "*",      "effect": "allow" },
+                { "action": "glob",               "resource": "*",      "effect": "allow" },
+                { "action": "grep",               "resource": "*",      "effect": "allow" },
+                { "action": "read",               "resource": "*.env",  "effect": "deny"  },
+                { "action": "read",               "resource": "*.env.*","effect": "deny"  },
+                { "action": "read",               "resource": "*.env.example", "effect": "allow" },
+                { "action": "read",               "resource": "*.env.sample",  "effect": "allow" },
+                { "action": "shell",              "resource": "*",      "effect": "deny"  },
+                { "action": "edit",               "resource": "*",      "effect": "deny"  },
+                { "action": "webfetch",           "resource": "*",      "effect": "deny"  },
+                { "action": "websearch",          "resource": "*",      "effect": "deny"  },
+                { "action": "execute",            "resource": "*",      "effect": "deny"  },
+                { "action": "question",           "resource": "*",      "effect": "deny"  },
+                { "action": "skill",              "resource": "*",      "effect": "deny"  },
+                { "action": "subagent",           "resource": "*",      "effect": "deny"  },
+                { "action": "external_directory", "resource": "*",      "effect": "deny"  }
+              ]
+            }
+          # One line per event so a long run is not silent. Tool output is never
+          # printed, only the event type and identifiers.
+          PROGRESS_FILTER: |
+            fromjson? // empty
+            | select(type == "object")
+            | (.type // "event") as $t
+            | [ $t,
+                (if has("tool") then "tool=\(.tool)" else empty end),
+                (if ((.part? // null) | type) == "object" then "part=\(.part.type // "")" else empty end),
+                (if ((.error? // null) | type) == "object" then "error=\(.error.message // .error.type // "")" else empty end)
+              ] | join(" ")
+        run: |
+          # GitHub Actions runs Linux steps with `bash -e`. This step manages
+          # its own error handling — it must observe a failing model run and
+          # then decide whether to fall back — so errexit is turned off
+          # explicitly instead of relying on being called in a `||` context.
+          set +e
+          set -uo pipefail
+
+          started="$(date +%s)"
+          timeout_secs=$(( ${OPENCODE_MAX_MINUTES:-15} * 60 ))
+
+          # Streams events to a file through tee, and one progress line per
+          # event to the job log. Deliberately no `|| true` on the pipeline:
+          # that would replace PIPESTATUS with the status of `true` and turn a
+          # failed model run into a success. PIPESTATUS[0] is opencode's own
+          # status, so the filter's exit status cannot mask it either.
+          run_model() {
+            local model="$1" events="$2" stderr_log="$3"
+            local rc=()
+
+            : >"$events"
+            : >"$stderr_log"
+
+            echo "::group::opencode run --model $model (timeout ${timeout_secs}s)"
+            timeout "$timeout_secs" \
+              opencode run --standalone --archived --format json \
+                --model "$model" \
+                "$(cat pr-context/prompt.md)" \
+              2>"$stderr_log" |
+              tee "$events" |
+              jq --unbuffered -R -r "$PROGRESS_FILTER"
+            rc=("${PIPESTATUS[@]}")
+            echo "::endgroup::"
+
+            return "${rc[0]}"
+          }
+
+          attempt() {
+            local model="$1"
+            local safe
+            safe="$(printf '%s' "$model" | tr '/#' '__')"
+            local events="pr-context/events-$safe.jsonl"
+            local stderr_log="pr-context/stderr-$safe.log"
+            # Not `status`: that name is read-only in zsh, which makes the
+            # script untestable outside bash for no benefit.
+            local run_status=0
+
+            run_model "$model" "$events" "$stderr_log" || run_status=$?
+
+            # With --format json a failure is reported as an 'error' event on
+            # stdout and nothing on stderr, so surface both before deciding.
+            if [ -s "$stderr_log" ]; then
+              echo "--- stderr ($model) ---"
+              cat "$stderr_log"
+            fi
+            if [ "$run_status" -ne 0 ]; then
+              echo "--- error events ($model) ---"
+              jq -R -r 'fromjson? // empty
+                        | select(type == "object")
+                        | select((.type // "") == "error")
+                        | "  \(.error.message // .message // .error.type // .)"' \
+                <"$events" 2>/dev/null || true
+            fi
+
+            LAST_EVENTS="$events"
+            LAST_STATUS="$run_status"
+            [ "$run_status" -eq 0 ]
+          }
+
+          LAST_EVENTS=""
+          LAST_STATUS=1
+          USED_MODEL=""
+
+          if [ -z "$OPENCODE_MODEL" ]; then
+            echo "::error::OPENCODE_MODEL is empty. Set it as a repository or environment variable." >&2
+            exit 1
+          fi
+
+          echo "Primary model:  $OPENCODE_MODEL"
+          echo "Fallback model: ${OPENCODE_FALLBACK_MODEL:-<none>}"
+
+          if attempt "$OPENCODE_MODEL"; then
+            USED_MODEL="$OPENCODE_MODEL"
+          elif [ -n "${OPENCODE_FALLBACK_MODEL:-}" ] &&
+               [ "$OPENCODE_FALLBACK_MODEL" != "$OPENCODE_MODEL" ]; then
+            echo "::warning::Primary model '$OPENCODE_MODEL' failed (status $LAST_STATUS). Trying '$OPENCODE_FALLBACK_MODEL'."
+            if attempt "$OPENCODE_FALLBACK_MODEL"; then
+              USED_MODEL="$OPENCODE_FALLBACK_MODEL"
+            fi
+          fi
+
+          if [ -z "$USED_MODEL" ]; then
+            echo "::error::Both models failed. Last exit status: $LAST_STATUS" >&2
+            echo "Events: $LAST_EVENTS" >&2
+            exit 1
+          fi
+
+          echo "Model '$USED_MODEL' finished in $(( $(date +%s) - started ))s."
+          printf 'model=%s\n' "$USED_MODEL" >>"$GITHUB_OUTPUT"
+          printf 'events=%s\n' "$LAST_EVENTS" >>"$GITHUB_OUTPUT"
+
+          # Extract the agent's text. Try the precise shape first — a text part
+          # carries `type: "text"` next to its `text` — then fall back to a
+          # generic walk of every `text` field, so an unexpected event schema
+          # still yields something to publish rather than an empty report.
+          extract_text() {
+            jq -R -r 'fromjson? // empty
+                      | select(type == "object")
+                      | [ .. | objects
+                          | select((.type? // "") == "text")
+                          | select((.text? | type) == "string")
+                          | .text ]
+                      | .[]' "$1" 2>/dev/null || true
+          }
+          extract_text_loose() {
+            jq -R -r 'fromjson? // empty
+                      | select(type == "object")
+                      | [ .. | objects
+                          | select((.text? | type) == "string")
+                          | .text ]
+                      | .[]' "$1" 2>/dev/null || true
+          }
+
+          extract_text "$LAST_EVENTS" >pr-context/all-text.txt || true
+          if [ ! -s pr-context/all-text.txt ]; then
+            echo "::warning::No 'type: text' parts found; falling back to a generic text scan."
+            extract_text_loose "$LAST_EVENTS" >pr-context/all-text.txt || true
+          fi
+
+          if [ ! -s pr-context/all-text.txt ]; then
+            echo "::error::The run produced no text output." >&2
+            echo "Events: $LAST_EVENTS" >&2
+            exit 1
+          fi
+
+          echo "Extracted $(wc -c <pr-context/all-text.txt) bytes of agent text."
+
+      - name: Refuse a report that contains the credential
+        run: |
+          set -euo pipefail
+
+          if [ -z "${OPENCODE_API_KEY:-}" ]; then
+            echo "::error::OPENCODE_API_KEY is unset; cannot verify the report is clean." >&2
+            exit 1
+          fi
+
+          # Scan every text part the agent wrote, before slicing, and write the
+          # text to a file first: `jq | grep -q` under pipefail would read an
+          # early match as a pipe failure.
+          if grep -qF -- "$OPENCODE_API_KEY" pr-context/all-text.txt; then
+            echo "::error::The model output contains the OpenCode credential. Refusing to publish." >&2
+            rm -f pr-context/all-text.txt
+            exit 1
+          fi
+          echo "Credential does not appear in the model output."
+
+      - name: Extract the review report
+        run: |
+          set -euo pipefail
+
+          # The report is the trailing run of lines starting at the heading.
+          heading_line="$(grep -n '^## OpenCode Review' pr-context/all-text.txt | tail -n 1 | cut -d: -f1 || true)"
+
+          if [ -z "$heading_line" ]; then
+            echo "::error::The model produced no '## OpenCode Review' heading." >&2
+            echo "::notice::Failing without publishing anything." >&2
+            exit 1
+          fi
+
+          tail -n "+$heading_line" pr-context/all-text.txt >pr-context/report.md
+
+          if ! grep -q '^\*\*Decision\*\*: \(APPROVE\|COMMENT\|REQUEST_CHANGES\)$' pr-context/report.md; then
+            echo "::error::The report has no valid '**Decision**:' line." >&2
+            exit 1
+          fi
+
+          # GitHub caps a review body at 65536 characters.
+          if [ "$(wc -c <pr-context/report.md)" -gt 65000 ]; then
+            head -c 64000 pr-context/report.md >pr-context/report.trimmed.md
+            printf '\n\n_...report truncated to fit GitHub'"'"'s 65536 character limit._\n' \
+              >>pr-context/report.trimmed.md
+            mv pr-context/report.trimmed.md pr-context/report.md
+            echo "::warning::Report truncated to fit GitHub's review body limit."
+          fi
+
+          echo "Report ready:"
+          grep '^\*\*Decision\*\*:' pr-context/report.md || true
+          wc -c pr-context/report.md
+
+      - name: Stage the report
+        env:
+          # Passed through env rather than interpolated into the script, so no
+          # expression is ever parsed as shell.
+          USED_MODEL: ${{ steps.run-review.outputs.model }}
+          HEAD_SHA: ${{ steps.pr-context.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p review-output
+          cp pr-context/report.md review-output/report.md
+          jq -n \
+            --arg model "$USED_MODEL" \
+            --arg version "$OPENCODE_VERSION" \
+            --arg head "$HEAD_SHA" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{model: $model, opencode_version: $version, head_sha: $head, workflow_run: $run}' \
+            >review-output/metadata.json
+          cat review-output/metadata.json
+
+      - name: Upload the review
+        uses: actions/upload-artifact@v4 # v4.6.2
+        with:
+          name: opencode-review
+          path: review-output/
+          retention-days: 7
+          if-no-files-found: error
+
+  post:
+    name: Post review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: review
+    # Posts for pull_request and for workflow_dispatch, which resolved a real
+    # PR number in the review job. Skipped when the review did not succeed, so
+    # a failed or refused run publishes nothing.
+    if: needs.review.result == 'success'
+    permissions:
+      pull-requests: write
+      # Read-only Actions scope, so the artifact handed over by the review job
+      # can be downloaded. Grants no write access to anything.
+      actions: read
+    steps:
+      - name: Download the review
+        uses: actions/download-artifact@v4 # v4.3.0
+        with:
+          name: opencode-review
+          path: review-input
+
+      - name: Publish the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.review.outputs.pr-number }}
+          HEAD_SHA: ${{ needs.review.outputs.head-sha }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -s review-input/report.md ]; then
+            echo "::error::The downloaded report is empty." >&2
+            exit 1
+          fi
+
+          # The head SHA comes from the review job, so the review is bound to
+          # the commit that was actually reviewed even if the PR moved on.
+          jq -n \
+            --arg commit "$HEAD_SHA" \
+            --rawfile body review-input/report.md \
+            '{commit_id: $commit, event: "COMMENT", body: $body}' >payload.json
+
+          response="$(gh api --method POST "repos/$REPO/pulls/$PR_NUMBER/reviews" --input payload.json)"
+          review_id="$(jq -r '.id // empty' <<<"$response")"
+
+          if [ -z "$review_id" ]; then
+            echo "::error::GitHub did not return a review id." >&2
+            jq -r '.message // empty' <<<"$response" >&2 || true
+            exit 1
+          fi
+
+          echo "Posted review $review_id on PR #$PR_NUMBER at $HEAD_SHA."
+          jq -r '.html_url // empty' <<<"$response"

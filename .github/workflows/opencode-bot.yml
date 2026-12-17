@@ -1,0 +1,61 @@
+# On-demand /oc bot for inline pull request review comments.
+#
+# This is the community action (dceoy/opencode-action), used only for the
+# comment-triggered flow. Automatic reviews on pull_request events live in
+# opencode-review.yml, which installs the CLI itself.
+#
+# Known upstream limitations of the v2 runtime, so they are not a surprise:
+#   - the bot replies only to pull_request_review_comment events;
+#     workflow_dispatch and fixed-prompt runs post nothing;
+#   - free-form review focus (a plain-text prompt) only works on runtime v1;
+#   - `model` is a single required input, so the fallback model is chosen here
+#     at configuration time, not at runtime.
+#
+# Setup and the list of variables: docs/opencode-review.md
+
+name: OpenCode bot
+
+on:
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  opencode:
+    name: Respond to /oc
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    environment: opencode-review
+
+    # Forks get no secrets and a read-only token. The called workflow also
+    # gates on comment author association (OWNER, MEMBER, COLLABORATOR) and on
+    # a configured mention, so neither gate is relied on alone.
+    if: >-
+      github.event.comment.user.type != 'Bot'
+      && github.event.pull_request.head.repo.full_name == github.repository
+
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      actions: read
+
+    uses: dceoy/opencode-action/.github/workflows/opencode-bot.yml@cda16d479232f0998a3046425dc43747f1c4c66e # v1.1.0
+    with:
+      # Config-time fallback: if OPENCODE_MODEL is unset or empty, use the
+      # fallback model instead. There is no runtime retry in this path.
+      model: ${{ vars.OPENCODE_MODEL || vars.OPENCODE_FALLBACK_MODEL || 'opencode/deepseek-v4.1-flash-free' }}
+      runtime: v2
+      mentions: /opencode,/oc
+      # Use the workflow's own GITHUB_TOKEN rather than exchanging the OIDC
+      # token for an OpenCode GitHub App token. This avoids installing the
+      # OpenCode GitHub App on the repository. On v2 the token is not placed in
+      # OpenCode's environment and `gh` runs unauthenticated; the launcher uses
+      # it only to reply to the comment thread.
+      use-github-token: true
+      timeout-minutes: 60
+    secrets:
+      # Optional. Free opencode/* models need no key. Set it only when
+      # OPENCODE_MODEL names a paid or Go model.
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
